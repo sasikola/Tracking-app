@@ -379,8 +379,16 @@ export default function FoodLogScreen({ navigation }) {
   const [editItem, setEditItem] = useState(null); // item being edited
   const [editIndex, setEditIndex] = useState(null); // index of item
   const [editVisible, setEditVisible] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const totals = sumMacros(entries);
+
+  const refreshEntries = async () => {
+    setRefreshing(true);
+    const loaded = await loadFoodLog(today());
+    setEntries(loaded);
+    setRefreshing(false);
+  };
 
   useFocusEffect(
     useCallback(() => {
@@ -446,6 +454,8 @@ export default function FoodLogScreen({ navigation }) {
           </View>
         }
         contentContainerStyle={styles.list}
+        onRefresh={refreshEntries}
+        refreshing={refreshing}
       />
 
       <Text style={styles.swipeHint}>

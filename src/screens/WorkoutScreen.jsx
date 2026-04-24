@@ -31,6 +31,14 @@ function StatCard({ label, value, color }) {
 
 export default function WorkoutScreen({ navigation }) {
   const [entries, setEntries] = useState([]);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const refreshEntries = async () => {
+    setRefreshing(true);
+    const result = await loadWorkoutLog(today());
+    setEntries(result);
+    setRefreshing(false);
+  };
 
   useFocusEffect(
     useCallback(() => {
@@ -90,6 +98,8 @@ export default function WorkoutScreen({ navigation }) {
           </View>
         }
         contentContainerStyle={styles.list}
+        onRefresh={refreshEntries}
+        refreshing={refreshing}
       />
       {entries.length > 0 && (
         <Text style={styles.deleteHint}>Long press an exercise to delete it</Text>

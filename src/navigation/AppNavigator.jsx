@@ -11,6 +11,7 @@ import AddFoodScreen from '../screens/AddFoodScreen';
 import WorkoutScreen from '../screens/WorkoutScreen';
 import AddWorkoutScreen from '../screens/AddWorkoutScreen';
 import ProgressScreen from '../screens/ProgressScreen';
+import SettingsScreen from '../screens/SettingsScreen';
 
 const Tab = createBottomTabNavigator();
 const Stack = createNativeStackNavigator();
@@ -96,6 +97,7 @@ function TabNavigator() {
             Food: 'food-apple',
             Workout: 'dumbbell',
             Progress: 'chart-line',
+            Settings: 'cog',
           };
           return (
             <Icon name={icons[route.name]} size={size} color={color} />
@@ -118,9 +120,20 @@ function TabNavigator() {
       })}
     >
       <Tab.Screen name="Dashboard" component={DashboardScreen} />
-      <Tab.Screen name="Food" component={FoodStack} />
+      <Tab.Screen
+        name="Food"
+        component={FoodStack}
+        listeners={({ navigation, route }) => ({
+          tabPress: e => {
+            if (route.state && route.state.index > 0) {
+              navigation.navigate('Food', { screen: 'FoodLog' });
+            }
+          },
+        })}
+      />
       <Tab.Screen name="Workout" component={WorkoutStack} />
       <Tab.Screen name="Progress" component={ProgressScreen} />
+      <Tab.Screen name="Settings" component={SettingsScreen} />
     </Tab.Navigator>
   );
 }

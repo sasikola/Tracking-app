@@ -1,10 +1,10 @@
 import React, { useState, useCallback } from 'react';
 import {
   View, Text, StyleSheet, ScrollView,
-  TouchableOpacity, Dimensions,
+  TouchableOpacity, Dimensions, RefreshControl,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
-import { loadFoodLog, loadWorkoutLog } from '../storage/storage';
+import { loadFoodLog, loadWorkoutLog, loadDailyGoals } from '../storage/storage';
 import { sumMacros } from '../utils/calculations';
 import { DAILY_GOALS } from '../constants/macros';
 import MacroCard from '../components/MacroCard.jsx';
@@ -57,19 +57,31 @@ function CalorieRing({ current, goal }) {
 export default function DashboardScreen({ navigation }) {
   const [totals, setTotals] = useState({ calories: 0, protein: 0, carbs: 0, fats: 0 });
   const [workouts, setWorkouts] = useState([]);
+  const [goals, setGoals] = useState(DAILY_GOALS);
+
+  const [refreshing, setRefreshing] = useState(false);
+
+  const refreshData = async () => {
+    const date = today();
+    const food = await loadFoodLog(date);
+    const w = await loadWorkoutLog(date);
+    const storedGoals = await loadDailyGoals();
+    setGoals(storedGoals || DAILY_GOALS);
+    setTotals(sumMacros(food));
+    setWorkouts(w);
+  };
 
   useFocusEffect(
     useCallback(() => {
-      const load = async () => {
-        const date = today();
-        const food = await loadFoodLog(date);
-        const w = await loadWorkoutLog(date);
-        setTotals(sumMacros(food));
-        setWorkouts(w);
-      };
-      load();
+      refreshData();
     }, [])
   );
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await refreshData();
+    setRefreshing(false);
+  };
 
   const greeting = () => {
     const h = new Date().getHours();
@@ -83,7 +95,13 @@ export default function DashboardScreen({ navigation }) {
   });
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      refreshControl={
+        <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#e94560" colors={['#e94560']} />
+      }
+    >
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.greeting}>{greeting()}</Text>
@@ -98,7 +116,7 @@ export default function DashboardScreen({ navigation }) {
             size={130}
             strokeWidth={12}
             current={totals.calories}
-            goal={DAILY_GOALS.calories}
+            goal={goals.calories}
             color="#e94560"
             label="kcal"
           />
@@ -106,8 +124,8 @@ export default function DashboardScreen({ navigation }) {
             <Text style={styles.ringStatLabel}>Consumed</Text>
             <Text style={styles.ringStatVal}>{Math.round(totals.calories)} kcal</Text>
             <Text style={[styles.ringStatLabel, { marginTop: 10 }]}>Remaining</Text>
-            <Text style={[styles.ringStatVal, totals.calories > DAILY_GOALS.calories && { color: '#ff6b6b' }]}>
-              {Math.max(DAILY_GOALS.calories - Math.round(totals.calories), 0)} kcal
+            <Text style={[styles.ringStatVal, totals.calories > goals.calories && { color: '#ff6b6b' }]}>
+              {Math.max(goals.calories - Math.round(totals.calories), 0)} kcal
             </Text>
           </View>
         </View>
@@ -115,9 +133,9 @@ export default function DashboardScreen({ navigation }) {
 
       {/* Macro Cards */}
       <View style={styles.macroBoxRow}>
-        <MacroCard label="Protein" current={totals.protein} goal={DAILY_GOALS.protein} unit="g" color="#e94560" />
-        <MacroCard label="Carbs" current={totals.carbs} goal={DAILY_GOALS.carbs} unit="g" color="#f5a623" />
-        <MacroCard label="Fats" current={totals.fats} goal={DAILY_GOALS.fats} unit="g" color="#50fa7b" />
+        <MacroCard label="Protein" current={totals.protein} goal={goals.protein} unit="g" color="#e94560" />
+        <MacroCard label="Carbs" current={totals.carbs} goal={goals.carbs} unit="g" color="#f5a623" />
+        <MacroCard label="Fats" current={totals.fats} goal={goals.fats} unit="g" color="#50fa7b" />
       </View>
 
       {/* Quick Actions */}

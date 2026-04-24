@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import {
   View, Text, StyleSheet, TextInput, TouchableOpacity,
-  ScrollView, Alert, KeyboardAvoidingView, Platform,
+  ScrollView, Alert, KeyboardAvoidingView, Platform, RefreshControl,
 } from 'react-native';
 import { loadWorkoutLog, saveWorkoutLog } from '../storage/storage';
 
@@ -58,6 +58,20 @@ export default function AddWorkoutScreen({ navigation }) {
   const [muscle, setMuscle] = useState('');
   const [sets, setSets] = useState([{ reps: '10', weight: '0' }]);
   const [notes, setNotes] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+
+  const resetForm = () => {
+    setName('');
+    setMuscle('');
+    setSets([{ reps: '10', weight: '0' }]);
+    setNotes('');
+  };
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    resetForm();
+    setRefreshing(false);
+  };
 
   const color = MUSCLE_COLORS[muscle] || '#e94560';
 
@@ -102,7 +116,13 @@ export default function AddWorkoutScreen({ navigation }) {
       style={{ flex: 1 }}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.content}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#e94560" colors={['#e94560']} />
+        }
+      >
 
         {/* Exercise Name */}
         <Text style={styles.sectionTitle}>EXERCISE NAME</Text>

@@ -1,422 +1,651 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
-  View, Text, StyleSheet, TextInput, TouchableOpacity,
-  ScrollView, FlatList, ActivityIndicator, Alert,
-  KeyboardAvoidingView, Platform, Keyboard,
+  View,
+  Text,
+  StyleSheet,
+  TextInput,
+  TouchableOpacity,
+  ScrollView,
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  Keyboard,
+  Modal,
+  RefreshControl,
+  Animated,
+  PanResponder,
+  ToastAndroid,
 } from 'react-native';
 import { loadFoodLog, saveFoodLog } from '../storage/storage';
 
 const today = () => new Date().toISOString().split('T')[0];
 
-// ─── Open Food Facts API ───────────────────────────────────────
-// Free, no API key needed. Returns nutrition per 100g.
-const searchFoods = async (query) => {
-  const url =
-    `https://world.openfoodfacts.org/cgi/search.pl` +
-    `?search_terms=${encodeURIComponent(query)}` +
-    `&search_simple=1&action=process&json=1&page_size=20` +
-    `&fields=product_name,brands,nutriments,serving_size,image_thumb_url`;
+const DEBOUNCE_MS = 300;
+const RESULTS_PER_PAGE = 4;
 
-  const response = await fetch(url, {
-    headers: { 'User-Agent': 'FitTracker/1.0' },
-  });
-  const data = await response.json();
-  return data.products || [];
+// ─── Category color map ───────────────────────────────────────
+const CATEGORY_COLORS = {
+  carb: '#f5a623',
+  protein: '#e94560',
+  fat: '#50fa7b',
+  fiber: '#8be9fd',
 };
 
-// Extract clean nutrition per 100g from Open Food Facts nutriments object
-const extractNutrition = (nutriments = {}) => ({
-  calories: parseFloat(nutriments['energy-kcal_100g'] ?? nutriments['energy-kcal'] ?? 0),
-  protein:  parseFloat(nutriments['proteins_100g']    ?? nutriments['proteins']    ?? 0),
-  carbs:    parseFloat(nutriments['carbohydrates_100g'] ?? nutriments['carbohydrates'] ?? 0),
-  fats:     parseFloat(nutriments['fat_100g']          ?? nutriments['fat']          ?? 0),
-});
+const ACTION_WIDTH = 110;
 
-// Scale per-100g values by quantity entered
-const scaleNutrition = (per100g, grams) => {
-  const factor = grams / 100;
-  return {
-    calories: parseFloat((per100g.calories * factor).toFixed(1)),
-    protein:  parseFloat((per100g.protein  * factor).toFixed(1)),
-    carbs:    parseFloat((per100g.carbs    * factor).toFixed(1)),
-    fats:     parseFloat((per100g.fats     * factor).toFixed(1)),
+const normalizeFoodName = name =>
+  String(name).trim().replace(/\s+/g, '_').toLowerCase();
+
+const formatFoodLabel = name =>
+  String(name)
+    .trim()
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, chr => chr.toUpperCase());
+
+// ─── Swipeable Result Card ─────────────────────────────────────
+function SwipeResultCard({ foodName, foodData, onAdd }) {
+  const translateX = useRef(new Animated.Value(0)).current;
+  const isOpen = useRef(false);
+  const catColor = CATEGORY_COLORS[foodData.category] ?? '#888';
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gestureState) =>
+        Math.abs(gestureState.dx) > 8 && Math.abs(gestureState.dy) < Math.abs(gestureState.dx),
+      onPanResponderMove: (_, gestureState) => {
+        const newX = isOpen.current ? gestureState.dx - ACTION_WIDTH : gestureState.dx;
+        const clamped = Math.min(0, Math.max(-ACTION_WIDTH, newX));
+        translateX.setValue(clamped);
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        const threshold = ACTION_WIDTH / 2;
+        if (gestureState.dx < -threshold || (isOpen.current && gestureState.dx < threshold)) {
+          Animated.spring(translateX, { toValue: -ACTION_WIDTH, useNativeDriver: true }).start(() => {
+            isOpen.current = true;
+          });
+        } else {
+          Animated.spring(translateX, { toValue: 0, useNativeDriver: true }).start(() => {
+            isOpen.current = false;
+          });
+        }
+      },
+    }),
+  ).current;
+
+  const close = () => {
+    Animated.spring(translateX, { toValue: 0, useNativeDriver: true }).start();
+    isOpen.current = false;
   };
-};
 
-// ─── Sub-components ───────────────────────────────────────────
+  const handleAdd = () => {
+    onAdd(foodName, foodData);
+    close();
+  };
 
-function MacroPreviewBar({ label, value, color }) {
   return (
-    <View style={styles.macroPreviewItem}>
-      <Text style={[styles.macroPreviewVal, { color }]}>{value}g</Text>
-      <Text style={styles.macroPreviewLabel}>{label}</Text>
+    <View style={styles.swipeContainer}>
+      <View style={styles.swipeActions}>
+        <TouchableOpacity style={styles.swipeAction} onPress={handleAdd}>
+          <Text style={styles.swipeActionText}>ADD</Text>
+        </TouchableOpacity>
+      </View>
+      <Animated.View
+        style={[styles.resultCard, { transform: [{ translateX }] }]}
+        {...panResponder.panHandlers}
+      >
+        <View style={styles.resultNameRow}>
+          <Text style={styles.resultName}>{formatFoodLabel(foodName)}</Text>
+          <View
+            style={[
+              styles.catTag,
+              { backgroundColor: catColor + '22', borderColor: catColor },
+            ]}
+          >
+            <Text style={[styles.catText, { color: catColor }]}>
+              {foodData.category}
+            </Text>
+          </View>
+        </View>
+
+        {foodData.tags?.length > 0 && (
+          <View style={styles.tagsRow}>
+            {foodData.tags.map((tag, i) => (
+              <View key={i} style={styles.tag}>
+                <Text style={styles.tagText}>{tag.replace(/_/g, ' ')}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        <View style={styles.macroRow}>
+          <View style={styles.macroCell}>
+            <Text style={styles.macroCellVal}>{foodData.calories}</Text>
+            <Text style={styles.macroCellLabel}>calories</Text>
+          </View>
+          <View style={[styles.macroCell, styles.macroDivider]}>
+            <Text style={[styles.macroCellVal, { color: '#e94560' }]}>
+              {foodData.protein}
+            </Text>
+            <Text style={styles.macroCellLabel}>protein</Text>
+          </View>
+          <View style={[styles.macroCell, styles.macroDivider]}>
+            <Text style={[styles.macroCellVal, { color: '#f5a623' }]}>
+              {foodData.carbs}
+            </Text>
+            <Text style={styles.macroCellLabel}>carbs</Text>
+          </View>
+          <View style={[styles.macroCell, styles.macroDivider]}>
+            <Text style={[styles.macroCellVal, { color: '#50fa7b' }]}>
+              {foodData.fat}
+            </Text>
+            <Text style={styles.macroCellLabel}>fat</Text>
+          </View>
+          <View style={[styles.macroCell, styles.macroDivider]}>
+            <Text style={[styles.macroCellVal, { color: '#8be9fd' }]}>
+              {foodData.fiber}
+            </Text>
+            <Text style={styles.macroCellLabel}>fiber</Text>
+          </View>
+        </View>
+      </Animated.View>
     </View>
   );
 }
 
-function SearchResultItem({ item, onSelect }) {
-  const name  = item.product_name || 'Unknown Product';
-  const brand = item.brands || '';
-  const n100  = extractNutrition(item.nutriments);
-  const hasData = n100.calories > 0 || n100.protein > 0;
-
+// ─── Selected Food Card ───────────────────────────────────────
+function SelectedFoodCard({ foodName, foodData, onChange }) {
+  const catColor = CATEGORY_COLORS[foodData.category] ?? '#888';
   return (
-    <TouchableOpacity
-      style={styles.resultCard}
-      onPress={() => onSelect(item)}
-      activeOpacity={0.75}
-    >
-      <View style={styles.resultLeft}>
-        <Text style={styles.resultName} numberOfLines={1}>{name}</Text>
-        {brand ? <Text style={styles.resultBrand} numberOfLines={1}>{brand}</Text> : null}
-        {hasData ? (
-          <Text style={styles.resultMacros}>
-            <Text style={{ color: '#e94560' }}>P {n100.protein.toFixed(1)}g  </Text>
-            <Text style={{ color: '#f5a623' }}>C {n100.carbs.toFixed(1)}g  </Text>
-            <Text style={{ color: '#50fa7b' }}>F {n100.fats.toFixed(1)}g</Text>
-            <Text style={{ color: '#888' }}>  per 100g</Text>
-          </Text>
-        ) : (
-          <Text style={styles.noDataText}>Nutrition data unavailable</Text>
-        )}
+    <View style={styles.selectedCard}>
+      {/* Header */}
+      <View style={styles.selectedHeader}>
+        <View style={styles.tick}>
+          <Text style={styles.tickText}>✓</Text>
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.selectedName}>{foodName}</Text>
+          <View
+            style={[
+              styles.catTag,
+              { backgroundColor: catColor + '22', borderColor: catColor },
+            ]}
+          >
+            <Text style={[styles.catText, { color: catColor }]}>
+              {foodData.category}
+            </Text>
+          </View>
+        </View>
+        <TouchableOpacity style={styles.changeBtn} onPress={onChange}>
+          <Text style={styles.changeBtnText}>Change</Text>
+        </TouchableOpacity>
       </View>
-      <View style={styles.resultRight}>
-        <Text style={styles.resultCal}>{Math.round(n100.calories)}</Text>
-        <Text style={styles.resultCalLabel}>kcal/100g</Text>
+
+      {/* Tags */}
+      {foodData.tags?.length > 0 && (
+        <View style={[styles.tagsRow, { marginBottom: 14 }]}>
+          {foodData.tags.map((tag, i) => (
+            <View key={i} style={styles.tag}>
+              <Text style={styles.tagText}>{tag.replace(/_/g, ' ')}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {/* Macro grid — raw values as returned by API */}
+      <Text style={styles.sectionTitle}>NUTRITION INFO</Text>
+      <View style={styles.nutriGrid}>
+        {[
+          { label: 'Calories', value: foodData.calories, color: '#fff' },
+          { label: 'Protein', value: foodData.protein, color: '#e94560' },
+          { label: 'Carbs', value: foodData.carbs, color: '#f5a623' },
+          { label: 'Fat', value: foodData.fat, color: '#50fa7b' },
+          { label: 'Fiber', value: foodData.fiber, color: '#8be9fd' },
+        ].map(m => (
+          <View key={m.label} style={styles.nutriCell}>
+            <Text style={[styles.nutriVal, { color: m.color }]}>{m.value}</Text>
+            <Text style={styles.nutriLabel}>{m.label}</Text>
+          </View>
+        ))}
       </View>
-    </TouchableOpacity>
+    </View>
   );
 }
 
 // ─── Main Screen ──────────────────────────────────────────────
 export default function AddFoodScreen({ navigation }) {
-  // Search state
-  const [query, setQuery]           = useState('');
-  const [results, setResults]       = useState([]);
-  const [searching, setSearching]   = useState(false);
+  // ALL useState must come before useRef — never split or reorder hooks
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState({});
+  const [searching, setSearching] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [searchDone, setSearchDone] = useState(false);
-  const searchTimeout               = useRef(null);
-
-  // Selected food state
-  const [selectedFood, setSelectedFood] = useState(null); // raw API item
-  const [per100g, setPer100g]           = useState(null); // { calories, protein, carbs, fats }
-  const [quantity, setQuantity]         = useState('100');
-
-  // Manual entry fallback state
-  const [manualMode, setManualMode] = useState(false);
+  const [countdown, setCountdown] = useState(0);
+  const [selectedName, setSelectedName] = useState(null);
+  const [selectedData, setSelectedData] = useState(null);
+  const [activeTab, setActiveTab] = useState('search');
   const [manualName, setManualName] = useState('');
-  const [manualCal, setManualCal]   = useState('');
-  const [manualP, setManualP]       = useState('');
-  const [manualC, setManualC]       = useState('');
-  const [manualF, setManualF]       = useState('');
+  const [manualCal, setManualCal] = useState('');
+  const [manualP, setManualP] = useState('');
+  const [manualC, setManualC] = useState('');
+  const [manualF, setManualF] = useState('');
+  const [selectedFoods, setSelectedFoods] = useState([]);
+  const [allFoods, setAllFoods] = useState({});
+  const [resultPage, setResultPage] = useState(1);
+  const [calculatedData, setCalculatedData] = useState(null);
+  const [calculating, setCalculating] = useState(false);
 
-  // ── Search with debounce ──
-  const handleQueryChange = (text) => {
-    setQuery(text);
-    setSelectedFood(null);
-    setPer100g(null);
-    setSearchDone(false);
+  const manualMode = activeTab === 'manual';
+  const selectedMode = activeTab === 'selected';
 
+  // useRef hooks always after useState
+  const searchTimeout = useRef(null);
+  const countdownTimer = useRef(null);
+
+  const clearCountdown = () => {
+    if (countdownTimer.current) clearInterval(countdownTimer.current);
+    setCountdown(0);
+  };
+
+  const resetSearch = () => {
+    setSelectedName(null);
+    setSelectedData(null);
+    setResults(Object.keys(allFoods).length ? allFoods : {});
+    setResultPage(1);
+    setSearchDone(true);
+    clearCountdown();
     if (searchTimeout.current) clearTimeout(searchTimeout.current);
-    if (text.trim().length < 2) { setResults([]); return; }
-
-    searchTimeout.current = setTimeout(async () => {
-      setSearching(true);
-      try {
-        const foods = await searchFoods(text.trim());
-        // Filter out items with no product name
-        setResults(foods.filter(f => f.product_name));
-      } catch (e) {
-        Alert.alert('Search Error', 'Could not reach the food database. Check your internet connection.');
-        setResults([]);
-      } finally {
-        setSearching(false);
-        setSearchDone(true);
-      }
-    }, 600); // 600ms debounce
   };
 
-  // ── Select a food from results ──
-  const handleSelect = (item) => {
+  const loadAllFoods = async () => {
+    setSearching(true);
+    try {
+      const response = await fetch('https://studentflowapi.onrender.com/api/foods');
+      if (!response.ok) throw new Error(`Server error: ${response.status}`);
+      const data = await response.json();
+      const filtered = Object.fromEntries(
+        Object.entries(data).filter(([, v]) => v && typeof v === 'object'),
+      );
+      setAllFoods(filtered);
+      setResults(filtered);
+      setResultPage(1);
+      setSearchDone(true);
+    } catch (e) {
+      Alert.alert('Load Error', `Could not fetch food list.
+${e.message}`);
+      setAllFoods({});
+      setResults({});
+      setSearchDone(true);
+    } finally {
+      setSearching(false);
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    loadAllFoods();
+    return () => {
+      if (searchTimeout.current) clearTimeout(searchTimeout.current);
+      if (countdownTimer.current) clearInterval(countdownTimer.current);
+    };
+  }, []);
+
+  // ── Debounced search ──
+  const handleQueryChange = text => {
+    setQuery(text);
+    setSelectedName(null);
+    setSelectedData(null);
+    if (searchTimeout.current) clearTimeout(searchTimeout.current);
+    if (countdownTimer.current) clearInterval(countdownTimer.current);
+
+    const queryValue = text.trim().toLowerCase();
+    if (queryValue.length < 2) {
+      setResults(Object.keys(allFoods).length ? allFoods : {});
+      setResultPage(1);
+      setSearchDone(true);
+      setSearching(false);
+      setCountdown(0);
+      return;
+    }
+
+    const normalizedQuery = queryValue.replace(/\s+/g, '_');
+
+    // Filter locally using the loaded food list.
+    const filtered = Object.fromEntries(
+      Object.entries(allFoods).filter(
+        ([name, value]) =>
+          normalizeFoodName(name).includes(normalizedQuery) ||
+          (value?.tags?.some(tag => tag.toLowerCase().includes(queryValue))) ||
+          (value?.category?.toLowerCase().includes(queryValue)),
+      ),
+    );
+
+    setResults(filtered);
+    setResultPage(1);
+    setSearchDone(true);
+    setSearching(false);
+    setCountdown(0);
+  };
+
+  // ── Select food from results ──
+  // const handleSelect = (name, data) => {
+  //   Keyboard.dismiss();
+  //   setSelectedName(name);
+  //   setSelectedData(data);
+  //   setResults({});
+  //   setQuery(name);
+  // };
+
+  const handleSelect = (name, data) => {
     Keyboard.dismiss();
-    const nutrition = extractNutrition(item.nutriments);
-    setSelectedFood(item);
-    setPer100g(nutrition);
-    setResults([]);
-    setQuery(item.product_name || '');
-    setQuantity('100');
+
+    // prevent duplicates
+    if (selectedFoods.find(f => f.name === name)) return;
+
+    setSelectedFoods(prev => [
+      ...prev,
+      {
+        name,
+        displayName: formatFoodLabel(name),
+        data,
+        quantity: 0,
+      },
+    ]);
+    setCalculatedData(null);
+
+    if (Platform.OS === 'android') {
+      ToastAndroid.show('Added to selected foods', ToastAndroid.SHORT);
+    } else {
+      Alert.alert('Added', 'Added to selected foods');
+    }
+
+    // Keep the search list visible after selecting an item.
+    setResults(Object.keys(allFoods).length ? allFoods : {});
+    setResultPage(1);
+    setQuery('');
   };
 
-  // ── Computed macros based on quantity ──
-  const computedMacros = selectedFood && per100g
-    ? scaleNutrition(per100g, parseFloat(quantity) || 0)
-    : null;
+  const updateQuantity = (index, qty) => {
+    const updated = [...selectedFoods];
+    updated[index].quantity = Number(qty);
+    setSelectedFoods(updated);
+    setCalculatedData(null);
+  };
+
+  const removeFood = index => {
+    const updated = selectedFoods.filter((_, i) => i !== index);
+    setSelectedFoods(updated);
+    setCalculatedData(null);
+  };
+
+  const handleCalculate = async () => {
+    if (selectedFoods.length === 0) {
+      Alert.alert('No Foods', 'Add at least one food');
+      return;
+    }
+
+    setCalculating(true);
+    const payload = {
+      items: selectedFoods.map(f => ({
+        name: f.name,
+        quantity: f.quantity,
+      })),
+    };
+
+    try {
+      const res = await fetch(
+        'https://studentflowapi.onrender.com/api/calculate',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+
+      if (!res.ok) {
+        throw new Error(`Server error ${res.status}`);
+      }
+
+      const data = await res.json();
+      setCalculatedData(data);
+      Alert.alert('Success', 'Macros calculated!');
+    } catch (e) {
+      Alert.alert('Error', `Failed to calculate macros. ${e.message}`);
+    } finally {
+      setCalculating(false);
+    }
+  };
 
   // ── Save entry ──
   const handleSave = async () => {
+    // ✅ Manual mode (no change)
     if (manualMode) {
       if (!manualName.trim()) {
         Alert.alert('Missing Info', 'Please enter a food name.');
         return;
       }
+
       const entry = {
+        type: 'manual',
         name: manualName.trim(),
         calories: parseFloat(manualCal) || 0,
-        protein:  parseFloat(manualP)   || 0,
-        carbs:    parseFloat(manualC)   || 0,
-        fats:     parseFloat(manualF)   || 0,
-        quantity: null,
-        source: 'manual',
+        protein: parseFloat(manualP) || 0,
+        carbs: parseFloat(manualC) || 0,
+        fats: parseFloat(manualF) || 0,
         time: new Date().toISOString(),
       };
+
       const existing = await loadFoodLog(today());
       await saveFoodLog(today(), [...existing, entry]);
-      navigation.goBack();
+      navigation.navigate('FoodLog');
       return;
     }
 
-    if (!selectedFood || !computedMacros) {
-      Alert.alert('No Food Selected', 'Please search and select a food first, or use manual entry.');
-      return;
-    }
-    const grams = parseFloat(quantity) || 0;
-    if (grams <= 0) {
-      Alert.alert('Invalid Quantity', 'Please enter a quantity greater than 0.');
+    if (!calculatedData) {
+      Alert.alert('Calculate First', 'Please calculate macros before saving.');
       return;
     }
 
+    const total = calculatedData.total || {};
     const entry = {
-      name:     selectedFood.product_name,
-      brand:    selectedFood.brands || '',
-      quantity: grams,
-      calories: computedMacros.calories,
-      protein:  computedMacros.protein,
-      carbs:    computedMacros.carbs,
-      fats:     computedMacros.fats,
-      per100g,
-      source: 'openfoodfacts',
+      type: 'meal',
+      items: selectedFoods.map(f => ({
+        name: f.name,
+        quantity: f.quantity,
+      })),
+      calories: total.calories || 0,
+      protein: total.protein || 0,
+      carbs: total.carbs || 0,
+      fats: total.fat || total.fats || 0,
+      fiber: total.fiber || 0,
+      total,
+      breakdown: calculatedData.breakdown,
       time: new Date().toISOString(),
     };
-    const existing = await loadFoodLog(today());
+
+    const existing = (await loadFoodLog(today())) || [];
     await saveFoodLog(today(), [...existing, entry]);
-    navigation.goBack();
+
+    navigation.navigate('FoodLog');
   };
 
-  const showResults = results.length > 0 && !selectedFood;
-  const showEmpty   = searchDone && results.length === 0 && !selectedFood && !searching;
+  const resultEntries = Object.entries(results);
+  const totalPages = Math.max(1, Math.ceil(resultEntries.length / RESULTS_PER_PAGE));
+  const visibleResults = resultEntries.slice(
+    (resultPage - 1) * RESULTS_PER_PAGE,
+    resultPage * RESULTS_PER_PAGE,
+  );
+  const hasResults = resultEntries.length > 0;
+  const showEmpty = searchDone && !hasResults && !searching && !selectedData;
 
-  // ─────────────────────────────────────────────────────────────
   return (
     <KeyboardAvoidingView
       style={{ flex: 1 }}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <ScrollView
-        style={styles.container}
-        contentContainerStyle={styles.content}
-        keyboardShouldPersistTaps="handled"
-      >
-
-        {/* ── Toggle: Search vs Manual ── */}
+      <View style={styles.container}>
         <View style={styles.modeToggle}>
           <TouchableOpacity
-            style={[styles.modeBtn, !manualMode && styles.modeBtnActive]}
-            onPress={() => setManualMode(false)}
+            style={[styles.modeBtn, activeTab === 'search' && styles.modeBtnActive]}
+            onPress={() => setActiveTab('search')}
           >
-            <Text style={[styles.modeBtnText, !manualMode && styles.modeBtnTextActive]}>
+            <Text
+              style={[
+                styles.modeBtnText,
+                activeTab === 'search' && styles.modeBtnTextActive,
+              ]}
+            >
               🔍 Search Food
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.modeBtn, manualMode && styles.modeBtnActive]}
-            onPress={() => setManualMode(true)}
+            style={[styles.modeBtn, activeTab === 'manual' && styles.modeBtnActive]}
+            onPress={() => setActiveTab('manual')}
           >
-            <Text style={[styles.modeBtnText, manualMode && styles.modeBtnTextActive]}>
+            <Text
+              style={[
+                styles.modeBtnText,
+                activeTab === 'manual' && styles.modeBtnTextActive,
+              ]}
+            >
               ✏️ Enter Manually
             </Text>
           </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.modeBtn, activeTab === 'selected' && styles.modeBtnActive]}
+            onPress={() => setActiveTab('selected')}
+          >
+            <Text
+              style={[
+                styles.modeBtnText,
+                activeTab === 'selected' && styles.modeBtnTextActive,
+              ]}
+            >
+              🛒 Selected Foods
+            </Text>
+          </TouchableOpacity>
         </View>
+        <ScrollView
+          style={styles.scrollArea}
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => {
+                setRefreshing(true);
+                loadAllFoods();
+              }}
+              tintColor="#e94560"
+              colors={['#e94560']}
+            />
+          }
+        >
 
-        {/* ══════════════════════════════════════════════════════
-            SEARCH MODE
-        ══════════════════════════════════════════════════════ */}
-        {!manualMode && (
+        {/* ══════════════════ SEARCH MODE ══════════════════ */}
+        {activeTab === 'search' && (
           <>
-            {/* Search Bar */}
-            <View style={styles.searchWrap}>
-              <Text style={styles.sectionTitle}>SEARCH FOOD DATABASE</Text>
-              <View style={styles.searchBar}>
-                <Text style={styles.searchIcon}>🔍</Text>
-                <TextInput
-                  style={styles.searchInput}
-                  value={query}
-                  onChangeText={handleQueryChange}
-                  placeholder="e.g. Chicken breast, Apple, Oats..."
-                  placeholderTextColor="#444"
-                  autoFocus={!selectedFood}
-                  returnKeyType="search"
+            <Text style={styles.sectionTitle}>SEARCH FOOD</Text>
+            <View style={styles.searchBar}>
+              <Text style={styles.searchIcon}>🔍</Text>
+              <TextInput
+                style={styles.searchInput}
+                value={query}
+                onChangeText={handleQueryChange}
+                placeholder="e.g. banana, chicken, oats..."
+                placeholderTextColor="#444"
+                autoFocus={!selectedData}
+              />
+              {(searching || countdown > 0) && (
+                <ActivityIndicator
+                  size="small"
+                  color="#e94560"
+                  style={{ marginRight: 8 }}
                 />
-                {searching && (
-                  <ActivityIndicator size="small" color="#e94560" style={{ marginRight: 12 }} />
-                )}
-                {query.length > 0 && !searching && (
-                  <TouchableOpacity onPress={() => {
-                    setQuery(''); setResults([]);
-                    setSelectedFood(null); setPer100g(null); setSearchDone(false);
-                  }}>
-                    <Text style={styles.clearBtn}>✕</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-              <Text style={styles.searchHint}>
-                Powered by Open Food Facts · {'>'}2M products
-              </Text>
+              )}
+              {query.length > 0 && (
+                <TouchableOpacity
+                  onPress={() => {
+                    setQuery('');
+                    resetSearch();
+                  }}
+                >
+                  <Text style={styles.clearBtn}>✕</Text>
+                </TouchableOpacity>
+              )}
             </View>
 
-            {/* Search Results */}
-            {showResults && (
-              <View style={styles.resultsWrap}>
+            {/* Status hint */}
+            {countdown > 0 && !searching && (
+              <Text style={styles.hintText}>
+                ⏳ Searching in {countdown}s...
+              </Text>
+            )}
+            {searching && (
+              <Text style={styles.hintText}>
+                🔎 Fetching from food database...
+              </Text>
+            )}
+
+            {/* Results list */}
+            {hasResults && !selectedData && (
+              <View style={{ marginTop: 8 }}>
                 <Text style={styles.sectionTitle}>RESULTS</Text>
-                {results.map((item, i) => (
-                  <SearchResultItem key={i} item={item} onSelect={handleSelect} />
+                {visibleResults.map(([name, data]) => (
+                  <SwipeResultCard
+                    key={name}
+                    foodName={name}
+                    foodData={data}
+                    onAdd={handleSelect}
+                  />
                 ))}
+
+                {totalPages > 1 && (
+                  <View style={styles.paginationRow}>
+                    <TouchableOpacity
+                      style={[
+                        styles.paginationBtn,
+                        resultPage === 1 && styles.paginationBtnDisabled,
+                      ]}
+                      onPress={() => setResultPage(prev => Math.max(1, prev - 1))}
+                      disabled={resultPage === 1}
+                    >
+                      <Text style={styles.paginationText}>Previous</Text>
+                    </TouchableOpacity>
+
+                    <Text style={styles.paginationInfo}>
+                      Page {resultPage} of {totalPages}
+                    </Text>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.paginationBtn,
+                        resultPage === totalPages && styles.paginationBtnDisabled,
+                      ]}
+                      onPress={() => setResultPage(prev => Math.min(totalPages, prev + 1))}
+                      disabled={resultPage === totalPages}
+                    >
+                      <Text style={styles.paginationText}>Next</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
               </View>
             )}
 
-            {/* Empty State */}
+            {/* Empty state */}
             {showEmpty && (
               <View style={styles.emptyWrap}>
                 <Text style={styles.emptyEmoji}>🤷</Text>
                 <Text style={styles.emptyTitle}>No results for "{query}"</Text>
-                <Text style={styles.emptyHint}>Try a different spelling or use manual entry</Text>
-              </View>
-            )}
-
-            {/* ── Selected Food Card ── */}
-            {selectedFood && per100g && (
-              <View style={styles.selectedCard}>
-                {/* Food Info */}
-                <View style={styles.selectedHeader}>
-                  <View style={styles.selectedTick}>
-                    <Text style={styles.selectedTickText}>✓</Text>
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.selectedName} numberOfLines={2}>
-                      {selectedFood.product_name}
-                    </Text>
-                    {selectedFood.brands ? (
-                      <Text style={styles.selectedBrand}>{selectedFood.brands}</Text>
-                    ) : null}
-                  </View>
-                  <TouchableOpacity
-                    onPress={() => { setSelectedFood(null); setPer100g(null); setQuery(''); }}
-                    style={styles.changeBtn}
-                  >
-                    <Text style={styles.changeBtnText}>Change</Text>
-                  </TouchableOpacity>
-                </View>
-
-                {/* Per 100g stats */}
-                <View style={styles.per100gRow}>
-                  <Text style={styles.per100gLabel}>Per 100g:</Text>
-                  <Text style={styles.per100gVal}>
-                    {Math.round(per100g.calories)} kcal ·{' '}
-                    <Text style={{ color: '#e94560' }}>P {per100g.protein.toFixed(1)}g</Text> ·{' '}
-                    <Text style={{ color: '#f5a623' }}>C {per100g.carbs.toFixed(1)}g</Text> ·{' '}
-                    <Text style={{ color: '#50fa7b' }}>F {per100g.fats.toFixed(1)}g</Text>
-                  </Text>
-                </View>
-
-                {/* Quantity Input */}
-                <View style={styles.quantitySection}>
-                  <Text style={styles.sectionTitle}>YOUR SERVING (g)</Text>
-                  <View style={styles.quantityRow}>
-                    {/* Quick preset buttons */}
-                    {['50', '100', '150', '200', '250'].map(q => (
-                      <TouchableOpacity
-                        key={q}
-                        style={[styles.presetBtn, quantity === q && styles.presetBtnActive]}
-                        onPress={() => setQuantity(q)}
-                      >
-                        <Text style={[styles.presetBtnText, quantity === q && styles.presetBtnTextActive]}>
-                          {q}g
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                  <View style={styles.quantityInputWrap}>
-                    <TextInput
-                      style={styles.quantityInput}
-                      value={quantity}
-                      onChangeText={setQuantity}
-                      keyboardType="numeric"
-                      placeholder="100"
-                      placeholderTextColor="#333"
-                    />
-                    <Text style={styles.quantityUnit}>grams</Text>
-                  </View>
-                </View>
-
-                {/* Live Calculated Macros */}
-                {computedMacros && parseFloat(quantity) > 0 && (
-                  <View style={styles.calcCard}>
-                    <Text style={styles.calcTitle}>
-                      CALCULATED FOR {quantity}g
-                    </Text>
-                    <View style={styles.calcRow}>
-                      <View style={styles.calcItem}>
-                        <Text style={styles.calcVal}>{Math.round(computedMacros.calories)}</Text>
-                        <Text style={styles.calcLabel}>kcal</Text>
-                      </View>
-                      <View style={[styles.calcItem, styles.calcDivider]}>
-                        <Text style={[styles.calcVal, { color: '#e94560' }]}>{computedMacros.protein}g</Text>
-                        <Text style={styles.calcLabel}>Protein</Text>
-                      </View>
-                      <View style={[styles.calcItem, styles.calcDivider]}>
-                        <Text style={[styles.calcVal, { color: '#f5a623' }]}>{computedMacros.carbs}g</Text>
-                        <Text style={styles.calcLabel}>Carbs</Text>
-                      </View>
-                      <View style={[styles.calcItem, styles.calcDivider]}>
-                        <Text style={[styles.calcVal, { color: '#50fa7b' }]}>{computedMacros.fats}g</Text>
-                        <Text style={styles.calcLabel}>Fats</Text>
-                      </View>
-                    </View>
-
-                    {/* Macro Split Bar */}
-                    <View style={styles.splitBarWrap}>
-                      {[
-                        { val: computedMacros.protein * 4, color: '#e94560' },
-                        { val: computedMacros.carbs   * 4, color: '#f5a623' },
-                        { val: computedMacros.fats    * 9, color: '#50fa7b' },
-                      ].map((m, i) => {
-                        const total = (computedMacros.protein * 4) + (computedMacros.carbs * 4) + (computedMacros.fats * 9);
-                        const pct = total > 0 ? (m.val / total) * 100 : 0;
-                        return (
-                          <View key={i} style={[styles.splitSegment, { flex: pct || 1, backgroundColor: m.color }]} />
-                        );
-                      })}
-                    </View>
-                    <View style={styles.splitLegend}>
-                      <Text style={[styles.splitLegendText, { color: '#e94560' }]}>
-                        Protein {Math.round(computedMacros.protein * 4 / (computedMacros.calories || 1) * 100)}%
-                      </Text>
-                      <Text style={[styles.splitLegendText, { color: '#f5a623' }]}>
-                        Carbs {Math.round(computedMacros.carbs * 4 / (computedMacros.calories || 1) * 100)}%
-                      </Text>
-                      <Text style={[styles.splitLegendText, { color: '#50fa7b' }]}>
-                        Fats {Math.round(computedMacros.fats * 9 / (computedMacros.calories || 1) * 100)}%
-                      </Text>
-                    </View>
-                  </View>
-                )}
+                <Text style={styles.emptyHint}>
+                  Try a different name or use manual entry
+                </Text>
               </View>
             )}
           </>
         )}
 
-        {/* ══════════════════════════════════════════════════════
-            MANUAL MODE
-        ══════════════════════════════════════════════════════ */}
+        {/* ══════════════════ MANUAL MODE ══════════════════ */}
         {manualMode && (
           <View style={styles.manualWrap}>
             <Text style={styles.sectionTitle}>FOOD NAME</Text>
@@ -428,8 +657,9 @@ export default function AddFoodScreen({ navigation }) {
               placeholderTextColor="#444"
               autoFocus
             />
-
-            <Text style={[styles.sectionTitle, { marginTop: 20 }]}>CALORIES</Text>
+            <Text style={[styles.sectionTitle, { marginTop: 20 }]}>
+              CALORIES
+            </Text>
             <View style={styles.calCard}>
               <TextInput
                 style={styles.calInput}
@@ -441,16 +671,35 @@ export default function AddFoodScreen({ navigation }) {
               />
               <Text style={styles.calUnit}>kcal</Text>
             </View>
-
             <Text style={[styles.sectionTitle, { marginTop: 16 }]}>MACROS</Text>
-            <View style={styles.macroRow}>
+            <View style={styles.macroInputRow}>
               {[
-                { label: 'Protein', val: manualP, set: setManualP, color: '#e94560' },
-                { label: 'Carbs',   val: manualC, set: setManualC, color: '#f5a623' },
-                { label: 'Fats',    val: manualF, set: setManualF, color: '#50fa7b' },
+                {
+                  label: 'Protein',
+                  val: manualP,
+                  set: setManualP,
+                  color: '#e94560',
+                },
+                {
+                  label: 'Carbs',
+                  val: manualC,
+                  set: setManualC,
+                  color: '#f5a623',
+                },
+                {
+                  label: 'Fats',
+                  val: manualF,
+                  set: setManualF,
+                  color: '#50fa7b',
+                },
               ].map(m => (
-                <View key={m.label} style={[styles.macroField, { borderTopColor: m.color }]}>
-                  <Text style={[styles.macroFieldLabel, { color: m.color }]}>{m.label}</Text>
+                <View
+                  key={m.label}
+                  style={[styles.macroField, { borderTopColor: m.color }]}
+                >
+                  <Text style={[styles.macroFieldLabel, { color: m.color }]}>
+                    {m.label}
+                  </Text>
                   <TextInput
                     style={styles.macroFieldInput}
                     value={m.val}
@@ -466,26 +715,84 @@ export default function AddFoodScreen({ navigation }) {
           </View>
         )}
 
-        {/* ── Add to Log Button ── */}
-        <TouchableOpacity
-          style={[
-            styles.saveBtn,
-            (!manualMode && !selectedFood) && styles.saveBtnDisabled,
-          ]}
-          onPress={handleSave}
-          activeOpacity={0.85}
-        >
-          <Text style={styles.saveBtnText}>ADD TO LOG</Text>
-        </TouchableOpacity>
+        {activeTab === 'selected' && (
+          <View style={{ marginTop: 12 }}>
+            <Text style={styles.sectionTitle}>SELECTED FOODS</Text>
+            {selectedFoods.length === 0 ? (
+              <View style={styles.emptyWrap}>
+                <Text style={styles.emptyEmoji}>🧾</Text>
+                <Text style={styles.emptyTitle}>No selected foods yet</Text>
+                <Text style={styles.emptyHint}>
+                  Pick items from Search Food first.
+                </Text>
+              </View>
+            ) : (
+              <View style={{ marginBottom: 12 }}>
+                {selectedFoods.map((food, index) => (
+                  <View key={index} style={styles.multiCard}>
+                    <View style={{ flex: 1, marginRight: 12 }}>
+                      <Text style={styles.selectedName}>
+                        {food.displayName || formatFoodLabel(food.name)}
+                      </Text>
+                      <TouchableOpacity onPress={() => removeFood(index)}>
+                        <Text style={styles.removeText}>Remove</Text>
+                      </TouchableOpacity>
+                    </View>
 
+                    <TextInput
+                      style={styles.qtyInput}
+                      placeholder="grams/ml"
+                      keyboardType="numeric"
+                      value={String(food.quantity)}
+                      onChangeText={val => updateQuantity(index, val)}
+                    />
+                  </View>
+                ))}
+              </View>
+            )}
+
+            <TouchableOpacity
+              style={[
+                styles.calculateBtn,
+                { backgroundColor: calculating ? '#555' : '#16213e' },
+              ]}
+              onPress={handleCalculate}
+              disabled={selectedFoods.length === 0 || calculating}
+            >
+              {calculating ? (
+                <View style={styles.calculateLoader}>
+                  <ActivityIndicator size="small" color="#fff" />
+                  <Text style={[styles.saveBtnText, { marginLeft: 8 }]}>Calculating...</Text>
+                </View>
+              ) : (
+                <Text style={styles.saveBtnText}>CALCULATE MACROS</Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {(manualMode || activeTab === 'selected') && (
+          <TouchableOpacity
+            style={[
+              styles.saveBtn,
+              activeTab === 'selected' && !calculatedData && styles.saveBtnDisabled,
+            ]}
+            onPress={handleSave}
+            disabled={activeTab === 'selected' && !calculatedData}
+            activeOpacity={0.85}
+          >
+            <Text style={styles.saveBtnText}>ADD TO LOG</Text>
+          </TouchableOpacity>
+        )}
       </ScrollView>
+    </View>
     </KeyboardAvoidingView>
   );
 }
 
-// ─── Styles ───────────────────────────────────────────────────
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0f0f1a' },
+  scrollArea: { flex: 1 },
   content: { padding: 16, paddingBottom: 50 },
 
   sectionTitle: {
@@ -496,7 +803,7 @@ const styles = StyleSheet.create({
     marginBottom: 10,
   },
 
-  // Mode Toggle
+  // Mode toggle
   modeToggle: {
     flexDirection: 'row',
     backgroundColor: '#1a1a2e',
@@ -511,11 +818,10 @@ const styles = StyleSheet.create({
     borderRadius: 9,
   },
   modeBtnActive: { backgroundColor: '#e94560' },
-  modeBtnText: { color: '#888', fontWeight: '700', fontSize: 13 },
+  modeBtnText: { color: '#888', fontWeight: '700', fontSize: 10 },
   modeBtnTextActive: { color: '#fff' },
 
-  // Search
-  searchWrap: { marginBottom: 16 },
+  // Search bar
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -524,43 +830,108 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     borderWidth: 1.5,
     borderColor: '#e94560',
+    marginBottom: 6,
   },
   searchIcon: { fontSize: 16, marginRight: 8 },
-  searchInput: {
-    flex: 1,
-    color: '#fff',
-    fontSize: 16,
-    paddingVertical: 14,
+  searchInput: { flex: 1, color: '#fff', fontSize: 16, paddingVertical: 14 },
+  clearBtn: { color: '#555', fontSize: 16, paddingHorizontal: 8 },
+  hintText: {
+    color: '#555',
+    fontSize: 11,
+    textAlign: 'right',
+    marginBottom: 12,
   },
-  clearBtn: { color: '#555', fontSize: 16, paddingHorizontal: 12 },
-  searchHint: { color: '#333', fontSize: 11, marginTop: 6, textAlign: 'right' },
 
-  // Results
-  resultsWrap: { marginBottom: 16 },
-  resultCard: {
-    backgroundColor: '#1a1a2e',
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 8,
-    flexDirection: 'row',
+  // Result card
+  swipeContainer: {
+    marginBottom: 10,
+    overflow: 'hidden',
+  },
+  swipeActions: {
+    position: 'absolute',
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: ACTION_WIDTH,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: '#e94560',
+    borderRadius: 14,
+  },
+  swipeAction: {
+    width: '100%',
+    height: '100%',
+    justifyContent: 'center',
     alignItems: 'center',
   },
-  resultLeft: { flex: 1, marginRight: 10 },
-  resultName: { color: '#fff', fontSize: 14, fontWeight: '700', marginBottom: 2 },
-  resultBrand: { color: '#555', fontSize: 12, marginBottom: 4 },
-  resultMacros: { fontSize: 12 },
-  noDataText: { color: '#444', fontSize: 12, fontStyle: 'italic' },
-  resultRight: { alignItems: 'flex-end' },
-  resultCal: { color: '#e94560', fontSize: 20, fontWeight: '900' },
-  resultCalLabel: { color: '#555', fontSize: 11 },
+  swipeActionText: {
+    color: '#fff',
+    fontWeight: '900',
+    letterSpacing: 1,
+  },
+  resultCard: {
+    backgroundColor: '#1a1a2e',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#1e1e3a',
+  },
+  resultNameRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  resultName: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '800',
+    flex: 1,
+    marginRight: 8,
+  },
+  catTag: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  catText: {
+    fontSize: 11,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 1,
+  },
+  tagsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 },
+  tag: {
+    backgroundColor: '#16213e',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  tagText: { color: '#888', fontSize: 11 },
+  macroRow: {
+    flexDirection: 'row',
+    borderTopWidth: 1,
+    borderTopColor: '#16213e',
+    paddingTop: 10,
+  },
+  macroCell: { flex: 1, alignItems: 'center' },
+  macroDivider: { borderLeftWidth: 1, borderLeftColor: '#16213e' },
+  macroCellVal: { color: '#fff', fontSize: 14, fontWeight: '800' },
+  macroCellLabel: { color: '#555', fontSize: 10, marginTop: 2 },
 
   // Empty
   emptyWrap: { alignItems: 'center', paddingVertical: 40 },
   emptyEmoji: { fontSize: 40, marginBottom: 10 },
-  emptyTitle: { color: '#fff', fontSize: 16, fontWeight: '700', marginBottom: 6 },
+  emptyTitle: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '700',
+    marginBottom: 6,
+  },
   emptyHint: { color: '#555', fontSize: 13, textAlign: 'center' },
 
-  // Selected Food Card
+  // Selected card
   selectedCard: {
     backgroundColor: '#1a1a2e',
     borderRadius: 16,
@@ -573,9 +944,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 10,
-    marginBottom: 12,
+    marginBottom: 10,
   },
-  selectedTick: {
+  tick: {
     width: 28,
     height: 28,
     borderRadius: 14,
@@ -583,9 +954,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  selectedTickText: { color: '#fff', fontWeight: '900', fontSize: 14 },
-  selectedName: { color: '#fff', fontSize: 15, fontWeight: '800', marginBottom: 2 },
-  selectedBrand: { color: '#555', fontSize: 12 },
+  tickText: { color: '#fff', fontWeight: '900', fontSize: 14 },
+  selectedName: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '800',
+    marginBottom: 6,
+  },
   changeBtn: {
     backgroundColor: '#16213e',
     borderRadius: 8,
@@ -594,79 +969,20 @@ const styles = StyleSheet.create({
   },
   changeBtnText: { color: '#e94560', fontSize: 12, fontWeight: '700' },
 
-  per100gRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    backgroundColor: '#0f3460',
-    borderRadius: 8,
-    padding: 10,
-    marginBottom: 16,
-    alignItems: 'center',
-  },
-  per100gLabel: { color: '#888', fontSize: 12, fontWeight: '600' },
-  per100gVal: { color: '#ccc', fontSize: 12, flex: 1 },
-
-  // Quantity
-  quantitySection: { marginBottom: 16 },
-  quantityRow: { flexDirection: 'row', gap: 8, marginBottom: 10, flexWrap: 'wrap' },
-  presetBtn: {
-    borderWidth: 1.5,
-    borderColor: '#333',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  presetBtnActive: { borderColor: '#e94560', backgroundColor: '#e9456022' },
-  presetBtnText: { color: '#666', fontSize: 13, fontWeight: '700' },
-  presetBtnTextActive: { color: '#e94560' },
-  quantityInputWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#0f3460',
-    borderRadius: 10,
-    paddingHorizontal: 14,
-  },
-  quantityInput: {
-    flex: 1,
-    color: '#fff',
-    fontSize: 28,
-    fontWeight: '900',
-    paddingVertical: 12,
-  },
-  quantityUnit: { color: '#555', fontSize: 16 },
-
-  // Calculated macros card
-  calcCard: {
+  // Nutrition grid
+  nutriGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
+  nutriCell: {
     backgroundColor: '#0f3460',
     borderRadius: 12,
     padding: 14,
+    alignItems: 'center',
+    width: '30%',
+    flexGrow: 1,
   },
-  calcTitle: {
-    color: '#e94560',
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 2,
-    marginBottom: 12,
-  },
-  calcRow: { flexDirection: 'row', marginBottom: 12 },
-  calcItem: { flex: 1, alignItems: 'center' },
-  calcDivider: { borderLeftWidth: 1, borderLeftColor: '#1a1a2e' },
-  calcVal: { color: '#fff', fontSize: 20, fontWeight: '900' },
-  calcLabel: { color: '#888', fontSize: 11, marginTop: 2 },
+  nutriVal: { fontSize: 20, fontWeight: '900', color: '#fff' },
+  nutriLabel: { color: '#888', fontSize: 11, marginTop: 4 },
 
-  splitBarWrap: {
-    flexDirection: 'row',
-    height: 6,
-    borderRadius: 3,
-    overflow: 'hidden',
-    marginBottom: 6,
-  },
-  splitSegment: { height: 6 },
-  splitLegend: { flexDirection: 'row', justifyContent: 'space-between' },
-  splitLegendText: { fontSize: 11, fontWeight: '700' },
-
-  // Manual Mode
+  // Manual
   manualWrap: { marginBottom: 16 },
   manualNameInput: {
     backgroundColor: '#1a1a2e',
@@ -693,7 +1009,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
   },
   calUnit: { color: '#555', fontSize: 16 },
-  macroRow: { flexDirection: 'row', gap: 10 },
+  macroInputRow: { flexDirection: 'row', gap: 10 },
   macroField: {
     flex: 1,
     backgroundColor: '#1a1a2e',
@@ -702,7 +1018,12 @@ const styles = StyleSheet.create({
     borderTopWidth: 3,
     alignItems: 'center',
   },
-  macroFieldLabel: { fontSize: 11, fontWeight: '800', letterSpacing: 1, marginBottom: 4 },
+  macroFieldLabel: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 1,
+    marginBottom: 4,
+  },
   macroFieldInput: {
     color: '#fff',
     fontSize: 24,
@@ -713,7 +1034,7 @@ const styles = StyleSheet.create({
   },
   macroFieldUnit: { color: '#555', fontSize: 12 },
 
-  // Save Button
+  // Save
   saveBtn: {
     backgroundColor: '#e94560',
     borderRadius: 14,
@@ -727,5 +1048,108 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     fontSize: 16,
     letterSpacing: 2,
+  },
+  multiCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#111',
+    padding: 12,
+    borderRadius: 12,
+    marginBottom: 10,
+  },
+
+  qtyInput: {
+    backgroundColor: '#222',
+    color: '#fff',
+    width: 90,
+    padding: 8,
+    borderRadius: 8,
+    textAlign: 'center',
+  },
+
+  calculateBtn: {
+    marginTop: 20,
+    padding: 15,
+    backgroundColor: '#e94560',
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  calculateLoader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  paginationRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 12,
+    gap: 10,
+  },
+  paginationBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    backgroundColor: '#1a1a2e',
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  paginationBtnDisabled: {
+    backgroundColor: '#333',
+  },
+  paginationText: {
+    color: '#fff',
+    fontWeight: '700',
+  },
+  paginationInfo: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
+    textAlign: 'center',
+    flex: 1,
+  },
+
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalContent: {
+    backgroundColor: '#0f0f1a',
+    borderRadius: 18,
+    padding: 18,
+    maxHeight: '80%',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  modalTitle: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '900',
+  },
+  closeBtn: {
+    color: '#e94560',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  modalBody: {
+    marginBottom: 10,
+  },
+  removeText: {
+    color: '#e94560',
+    fontSize: 12,
+    marginTop: 4,
+  },
+
+  resultText: {
+    color: '#fff',
+    fontSize: 16,
+    marginBottom: 5,
   },
 });
